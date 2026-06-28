@@ -45,8 +45,17 @@ xyelem = ""
 princ = False
 
 try:
-    forge = launch_utils.git_tag()[0:2] == "f2"
-    reforge = launch_utils.git_tag()[0:2] == "f1" or launch_utils.git_tag() == "classic"
+    _tag = launch_utils.git_tag()
+    forge = _tag[0:2] == "f2"
+    reforge = _tag[0:2] == "f1" or _tag == "classic"
+    if _tag == "neo":                       # ponytail: forge-classic 版本号, LoRA 走 forge patch 系统(同 reforge)
+        try:
+            from backend.args import dynamic_args
+            _online = bool(getattr(dynamic_args, "online_lora", False))
+        except Exception:
+            _online = False
+        forge = _online                     # online -> lora_patches (lbwf)
+        reforge = not _online               # offline(默认) -> patches (lbwrf)
 except:
     forge = reforge = False
 
@@ -55,8 +64,9 @@ BLOCKID17=["BASE","IN01","IN02","IN04","IN05","IN07","IN08","M00","OUT03","OUT04
 BLOCKID12=["BASE","IN04","IN05","IN07","IN08","M00","OUT00","OUT01","OUT02","OUT03","OUT04","OUT05"]
 BLOCKID20=["BASE","IN00","IN01","IN02","IN03","IN04","IN05","IN06","IN07","IN08","M00","OUT00","OUT01","OUT02","OUT03","OUT04","OUT05","OUT06","OUT07","OUT08"]
 BLOCKIDFLUX = ["CLIP", "T5", "IN"] + ["D{:002}".format(x) for x in range(19)] + ["S{:002}".format(x) for x in range(38)] + ["OUT"] # Len: 61
-BLOCKNUMS = [12,17,20,26, len(BLOCKIDFLUX)]
-BLOCKIDS=[BLOCKID12,BLOCKID17,BLOCKID20,BLOCKID26,BLOCKIDFLUX]
+BLOCKIDANIMA = ["BASE", "TE"] + ["B{:02}".format(i) for i in range(28)] + ["OUT"] # Len: 31 (anima/Wan DiT: 28 transformer blocks)
+BLOCKNUMS = [12,17,20,26, len(BLOCKIDFLUX), len(BLOCKIDANIMA)]
+BLOCKIDS=[BLOCKID12,BLOCKID17,BLOCKID20,BLOCKID26,BLOCKIDFLUX,BLOCKIDANIMA]
 
 BLOCKS=["encoder",
 "diffusion_model_input_blocks_0_",
@@ -458,10 +468,10 @@ class Script(modules.scripts.Script):
                     refresh = False
                     for key, vals in lora_patch.items():
                         n_vals = []
-                        for v in [v for v in vals if v[1][0] in LORAS]:
+                        for v in [v for v in vals if lbw_patch_type(v) in LORAS]:
                             if s is not None and s == params.sampling_step:
                                 if not stop:
-                                    ratio, _ = ratiodealer(key.replace(".","_"), l, e)
+                                    ratio, _ = ratiodealer(key.replace(".","_"), l, e, self.is_flux, self.is_anima)
                                     n_vals.append((ratio * m, *v[1:]))
                                 else:
                                     n_vals.append((0, *v[1:]))
@@ -498,10 +508,10 @@ class Script(modules.scripts.Script):
                 shared.sd_model.forge_objects.unet.unpatch_model(device_to=devices.device)
                 for key, vals in shared.sd_model.forge_objects.unet.patches.items():
                     n_vals = []
-                    lvals = [val for val in vals if val[1][0] in LORAS]
+                    lvals = [val for val in vals if lbw_patch_type(val) in LORAS]
                     for s, v, m, l, e in zip(self.startsf, lvals, self.uf, self.lf, self.ef):
                         if s is not None and s == params.sampling_step:
-                            ratio, errormodules = ratiodealer(key.replace(".","_"), l, e)
+                            ratio, errormodules = ratiodealer(key.replace(".","_"), l, e, self.is_flux, self.is_anima)
                             n_vals.append((ratio * m, *v[1:]))
                         else:
                             n_vals.append(v)
@@ -512,7 +522,7 @@ class Script(modules.scripts.Script):
                 shared.sd_model.forge_objects.unet.unpatch_model(device_to=devices.device)
                 for key, vals in shared.sd_model.forge_objects.unet.patches.items():
                     n_vals = []
-                    lvals = [val for val in vals if val[1][0] in LORAS]
+                    lvals = [val for val in vals if lbw_patch_type(val) in LORAS]
                     for s, v, m, l, e in zip(self.stopsf, lvals, self.uf, self.lf, self.ef):
                         if s is not None and s == params.sampling_step:
                             n_vals.append((0, *v[1:]))
@@ -854,6 +864,7 @@ def lorachecker(self):
     self.is_sd2 = type(model).__name__ == "StableDiffusion2" or getattr(model,'is_sd2', False)
     self.is_sd1 = type(model).__name__ == "StableDiffusion" or getattr(model,'is_sd1', False)
     self.is_flux = type(model).__name__ == "Flux" or getattr(model,'is_flux', False)
+    self.is_anima = type(model).__name__ == "Anima" or getattr(model,'is_anima', False) or getattr(model,'is_wan', False)
     
     self.log["isnet"] = self.isnet 
     self.log["isxl"] = self.is_sdxl
@@ -924,11 +935,11 @@ def loradealer(self, prompts,lratios,elementals, extra_network_data = None):
                     else:
                         ratios[i] = float(r)
                         
-                if not (len(ratios) == 26 or len(ratios) == 61):
+                if not (len(ratios) == 26 or len(ratios) == 61 or len(ratios) == len(BLOCKIDANIMA)):
                     ratios = to26(ratios)
                 setnow = True
             else:
-                ratios = [1] * 61 if self.is_flux else [1] * 26
+                ratios = [1] * 61 if self.is_flux else ([1] * len(BLOCKIDANIMA) if self.is_anima else [1] * 26)
 
             if elem in elementals:
                 setnow = True
@@ -1048,13 +1059,13 @@ def load_loras_blocks(self, names, lwei,te,unet,elements,ltype = "lora", starts 
 
     elif "forge" == ltype:
         lora_patches = shared.sd_model.forge_objects_after_applying_lora.unet.patches if "reforge" in ltype else shared.sd_model.forge_objects_after_applying_lora.unet.lora_patches 
-        lbwf(lora_patches, unet, lwei, elements, starts, self.is_flux)
+        lbwf(lora_patches, unet, lwei, elements, starts, self.is_flux, self.is_anima)
 
         lora_patches = shared.sd_model.forge_objects_after_applying_lora.clip.patcher.patches if "reforge" in ltype else shared.sd_model.forge_objects_after_applying_lora.clip.patcher.lora_patches
-        lbwf(lora_patches, te, lwei, elements, starts, self.is_flux)
+        lbwf(lora_patches, te, lwei, elements, starts, self.is_flux, self.is_anima)
 
     elif "reforge" == ltype:
-        lbwrf(te, unet, lwei, elements, starts)
+        lbwrf(te, unet, lwei, elements, starts, self.is_flux, self.is_anima)
 
     try:
         import lora_ctl_network as ctl
@@ -1226,7 +1237,16 @@ def lbw(lora,lwei,elemental):
 
 LORAS = ["lora", "loha", "lokr"]
 
-def lbwf(after_applying_lora_patches, ms, lwei, elements, starts, flux):
+
+def lbw_patch_type(v):
+    # ponytail: forge-classic(neo) patch = (strength, WeightAdapter, ...) -> type at .name;
+    #           legacy patch = (strength, (type, ...), ...) -> type at [0]; diff tuple -> None
+    t = v[1]
+    if isinstance(t, (list, tuple)):
+        return t[0] if len(t) == 2 else None
+    return getattr(t, "name", None)
+
+def lbwf(after_applying_lora_patches, ms, lwei, elements, starts, flux, anima=False):
     errormodules = []
     dict_lora_patches = dict(after_applying_lora_patches.items())
 
@@ -1242,9 +1262,9 @@ def lbwf(after_applying_lora_patches, ms, lwei, elements, starts, flux):
             continue
         for key, vals in lora_patches.items():
             n_vals = []
-            lvs = [v for v in vals if v[1][0] in LORAS]
+            lvs = [v for v in vals if lbw_patch_type(v) in LORAS]
             for v in lvs:
-                ratio, picked = ratiodealer(key.replace(".","_"), l, e, flux)
+                ratio, picked = ratiodealer(key.replace(".","_"), l, e, flux, anima)
                 n_vals.append([ratio * m if s is None or s == 0 else 0, *v[1:]])
                 if not picked:
                     errormodules.append(key)
@@ -1261,22 +1281,22 @@ def lbwf(after_applying_lora_patches, ms, lwei, elements, starts, flux):
     if len(errormodules) > 0:
         print("Unknown modules:", errormodules)
 
-def lbwrf(mt, mu, lwei, elemental, starts):
+def lbwrf(mt, mu, lwei, elemental, starts, flux=False, anima=False):
     errormodules = []
     for key, vals in shared.sd_model.forge_objects_after_applying_lora.unet.patches.items():
         n_vals = []
-        lvals = [val for val in vals if val[1][0] in LORAS]
+        lvals = [val for val in vals if lbw_patch_type(val) in LORAS]
         for v, m, l, e ,s in zip(lvals, mu, lwei, elemental, starts):
-            ratio, picked = ratiodealer(key.replace(".","_"), l, e)
+            ratio, picked = ratiodealer(key.replace(".","_"), l, e, flux, anima)
             n_vals.append((ratio * m if s is None else 0, *v[1:]))
             if not picked:errormodules.append(key)
         shared.sd_model.forge_objects_after_applying_lora.unet.patches[key] = n_vals
 
     for key, vals in shared.sd_model.forge_objects_after_applying_lora.clip.patcher.patches.items():
         n_vals = []
-        lvals = [val for val in vals if val[1][0] in LORAS]
+        lvals = [val for val in vals if lbw_patch_type(val) in LORAS]
         for v, m, l, e in zip(lvals, mt, lwei, elemental):
-            ratio, picked = ratiodealer(key.replace(".","_"), l, e)
+            ratio, picked = ratiodealer(key.replace(".","_"), l, e, flux, anima)
             n_vals.append((ratio * m, *v[1:]))
             if not picked:errormodules.append(key)
         shared.sd_model.forge_objects_after_applying_lora.clip.patcher.patches[key] = n_vals
@@ -1284,7 +1304,7 @@ def lbwrf(mt, mu, lwei, elemental, starts):
     if len(errormodules) > 0:
         print("Unknown modules:",errormodules)
 
-def ratiodealer(key, lwei, elemental:str, flux = False):
+def ratiodealer(key, lwei, elemental:str, flux = False, anima = False):
     ratio = 1
     picked = False
     elemental = elemental.replace("\n", ",")
@@ -1295,6 +1315,11 @@ def ratiodealer(key, lwei, elemental:str, flux = False):
         block = elemkey = get_flux_blocks(key)
         if block in BLOCKIDFLUX:
             ratio = lwei[BLOCKIDFLUX.index(block)]
+            picked = True
+    elif anima:
+        block = elemkey = get_anima_blocks(key)
+        if block in BLOCKIDANIMA:
+            ratio = lwei[BLOCKIDANIMA.index(block)]
             picked = True
     else:
         for i,block in enumerate(BLOCKS):
@@ -1309,7 +1334,7 @@ def ratiodealer(key, lwei, elemental:str, flux = False):
         skey = key + elemkey
         for d in elemental:
             if d.count(":") != 2 :continue
-            dbs,dws,dr = (hyphener(d.split(":")[0],BLOCKIDFLUX if flux else BLOCKID26),d.split(":")[1],d.split(":")[2])
+            dbs,dws,dr = (hyphener(d.split(":")[0],BLOCKIDFLUX if flux else (BLOCKIDANIMA if anima else BLOCKID26)),d.split(":")[1],d.split(":")[2])
             dbs,dws = (dbs.split(" "), dws.split(" "))
             dbn,dbs = (True,dbs[1:]) if dbs[0] == "NOT" else (False,dbs)
             dwn,dws = (True,dws[1:]) if dws[0] == "NOT" else (False,dws)
@@ -1402,6 +1427,16 @@ def get_flux_blocks(key):
         return "IN"
     if "final_layer" in key:
         return "OUT"
+    return "Not Merge"
+
+def get_anima_blocks(key):
+    # anima/Wan DiT: 28 transformer blocks + BASE(x/t_embedder) + TE(llm_adapter) + OUT(final_layer)
+    # key 已被 replace(".","_") 处理, 用 substring/正则匹配, 不依赖前缀
+    if "llm_adapter" in key: return "TE"
+    if "final_layer" in key: return "OUT"
+    if "x_embedder" in key or "t_embedder" in key: return "BASE"
+    match = re.search(r'blocks_(\d+)_', key)
+    if match: return f"B{match.group(1).zfill(2)}"
     return "Not Merge"
 
 class InputAccordionImpl(gr.Checkbox):
