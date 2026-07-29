@@ -48,7 +48,7 @@ try:
     _tag = launch_utils.git_tag()
     forge = _tag[0:2] == "f2"
     reforge = _tag[0:2] == "f1" or _tag == "classic"
-    if _tag == "neo":                       # ponytail: forge-classic 版本号, LoRA 走 forge patch 系统(同 reforge)
+    if _tag.startswith("neo"):              # ponytail: forge-classic(neo) — git_tag() 返回 "neo 2.27" 等, 不能精确 == "neo"; 修前 forge/reforge 全为 False, ltype 落到 "nets" 调用 lbw() 触发 'Network' has no attribute 'modules'
         try:
             from backend.args import dynamic_args
             _online = bool(getattr(dynamic_args, "online_lora", False))
